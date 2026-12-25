@@ -36664,7 +36664,7 @@ Escape Timer: %*]]
 							end
 						end)
 					end)
-				end)
+				end
 
 				task.spawn(function()
 					pcall(function()
