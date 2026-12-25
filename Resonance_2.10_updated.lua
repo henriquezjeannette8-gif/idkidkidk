@@ -17695,7 +17695,7 @@ do
 							AutoClickerTransparency = 0,
 							SelectedACPose = "Default",
 							CustomACPresetName = "",
-							AntiLagSens = 3,
+							AntiLagSens = 15,
 							AntiLagMode = "Default",
 							InputLgDelay = 0.05,
 							GucciType = "CreatureBlobman",
@@ -21708,6 +21708,16 @@ end
 							end
 							func22()
 
+							pcall(function()
+								local gucciChar, gucciRoot, gucciHum = api.Char()
+								if gucciChar and gucciRoot and gucciHum and gucciHum.Health > 0 then
+									api.ResetVelocity(gucciRoot)
+									if not api.IsPartOwner(gucciRoot) then
+										api.SNO(gucciRoot)
+									end
+									task.delay(0.35, api.RNO, gucciRoot)
+								end
+							end)
 							if table16.InvConn then
 								table16.InvConn:Disconnect()
 							end
@@ -34011,6 +34021,10 @@ Escape Timer: %*]]
 
 		do
 			local state12 = false
+			local smoothedDelta = 1 / 60
+			local lowSince = nil
+			local highSince = nil
+			local autoEnabled = false
 
 			task.delay(2.5, function()
 				state12 = true
@@ -34020,11 +34034,41 @@ Escape Timer: %*]]
 				if unloaded or not state12 or not featureState.AutoAntiLag then
 					return
 				end
+
+				if deltaTime > 0 then
+					smoothedDelta = smoothedDelta * 0.9 + deltaTime * 0.1
+				end
+
+				local fps = 1 / smoothedDelta
 				local antiLagSens = configValues.AntiLagSens
 
-				if math.floor(1 / deltaTime) < antiLagSens and toggles.AntiLag and not toggles.AntiLag.Value then
-					notify("Anti Lag Enabled || Too low fps", "Auto Anti Lag")
-					toggles.AntiLag:SetValue(true)
+				if toggles.AntiLag and not toggles.AntiLag.Value then
+					if fps < antiLagSens then
+						lowSince = lowSince or os.clock()
+
+						if os.clock() - lowSince >= 2 then
+							notify("Anti Lag Enabled || Too low fps", "Auto Anti Lag")
+							autoEnabled = true
+							toggles.AntiLag:SetValue(true)
+							lowSince = nil
+							highSince = nil
+						end
+					else
+						lowSince = nil
+					end
+				elseif autoEnabled and toggles.AntiLag and toggles.AntiLag.Value then
+					if fps > antiLagSens * 1.5 then
+						highSince = highSince or os.clock()
+
+						if os.clock() - highSince >= 5 then
+							notify("Anti Lag Disabled || fps recovered", "Auto Anti Lag")
+							autoEnabled = false
+							toggles.AntiLag:SetValue(false)
+							highSince = nil
+						end
+					else
+						highSince = nil
+					end
 				end
 			end)
 		end
@@ -37146,6 +37190,7 @@ Escape Timer: %*]]
 
 				task.spawn(function()
 					local sitterCooldown = 0
+					local sitterNotifyCooldown = 0
 
 					while featureState.UnbreakableGucci and not unloaded do
 						local character, rootPart, humanoid = api.Char()
@@ -37153,11 +37198,12 @@ Escape Timer: %*]]
 						if character and rootPart and humanoid then
 							local ragdolled = humanoid:FindFirstChild("Ragdolled")
 
-							if isHeld.Value or (ragdolled and ragdolled.Value) then
+							if (isHeld and isHeld.Value) or (ragdolled and ragdolled.Value) then
 								pcall(function()
 									remotes.Struggle:FireServer()
 									api.SNO(rootPart)
 									api.ResetVelocity(rootPart)
+									rootPart.Anchored = false
 								end)
 							end
 
@@ -37166,26 +37212,47 @@ Escape Timer: %*]]
 							end)
 
 							if not featureState.GucciAntiGrab then
-								pcall(api.SetGucciAntiGrab, true)
+								pcall(function()
+									if toggles.GucciAntiGrab then
+										toggles.GucciAntiGrab:SetValue(true)
+									else
+										api.SetGucciAntiGrab(true)
+									end
+								end)
 							end
 
-							local gucciVehicle = workspace:FindFirstChild("GucciRSC") or (toysFolder and toysFolder:FindFirstChild("GucciRSC"))
+							local spawnToys = workspace:FindFirstChild(localPlayer.Name .. "SpawnedInToys")
+							local gucciVehicle = workspace:FindFirstChild("GucciRSC")
+								or (spawnToys and spawnToys:FindFirstChild("GucciRSC"))
+								or (toysFolder and toysFolder:FindFirstChild("GucciRSC"))
+
+							if not gucciVehicle and humanoid then
+								local mySeatPart = humanoid.SeatPart
+								if mySeatPart then
+									gucciVehicle = mySeatPart:FindFirstAncestorWhichIsA("Model") or mySeatPart.Parent
+								end
+							end
+
 							local gucciSeat = gucciVehicle and gucciVehicle:FindFirstChildWhichIsA("Seat", true)
 							local occupant = gucciSeat and gucciSeat.Occupant
 							local occupantCharacter = occupant and occupant.Parent
 
-							if occupantCharacter and occupantCharacter ~= character and os.clock() > sitterCooldown then
+							if occupantCharacter and occupantCharacter ~= character then
 								local occupantHumanoid = occupantCharacter:FindFirstChildOfClass("Humanoid")
 
-								sitterCooldown = os.clock() + 2
+								if os.clock() > sitterCooldown then
+									sitterCooldown = os.clock() + 0.5
+									pcall(function()
+										if occupantHumanoid then
+											occupantHumanoid.Sit = false
+										end
+									end)
+								end
 
-								pcall(function()
-									if occupantHumanoid then
-										occupantHumanoid.Sit = false
-									end
-								end)
-
-								notify("Unbreakable Gucci ejected a sitter from your blobman!", "Invincibility")
+								if os.clock() > sitterNotifyCooldown then
+									sitterNotifyCooldown = os.clock() + 3
+									notify("Unbreakable Gucci ejected a sitter from your blobman!", "Invincibility")
+								end
 							end
 
 							if featureState.WalkSpeed and humanoid.WalkSpeed ~= configValues.WalkSpeed then
@@ -37201,7 +37268,9 @@ Escape Timer: %*]]
 							end
 						end
 
-						task.wait(0.25)
+						task.wait(0.1)
+					end
+				end(0.25)
 					end
 				end)
 			end,
@@ -37607,11 +37676,31 @@ Escape Timer: %*]]
 		Antis:AddToggle("AutoAntiLag", {
 			Text = "Auto Anti Lag",
 			Default = true,
-			Tooltip = "Enables anti-lag for you if too low fps",
+			Tooltip = "Auto-enables Anti Lag while fps stays low and turns it back off once fps recovers",
 			Callback = function(autoAntiLag)
 				featureState.AutoAntiLag = autoAntiLag
 			end,
 		})
+
+		task.spawn(function()
+			while task.wait(1.5) do
+				if unloaded then
+					return
+				end
+
+				if toggles.AntiLag and toggles.AntiLag.Value then
+					local character = api.Char()
+
+					if character then
+						for _, child in pairs(character:GetDescendants()) do
+							if child:IsA("TouchInterest") then
+								child:Destroy()
+							end
+						end
+					end
+				end
+			end
+		end)
 
 		Antis:AddToggle("AntiInvis", {
 			Text = "Anti Invis",
@@ -37875,7 +37964,8 @@ Escape Timer: %*]]
 
 		Config:AddSlider("AntiLagSens", {
 			Text = "Auto Anti-Lag Sensitivity",
-			Default = 3,
+			Tooltip = "fps threshold for Auto Anti Lag",
+			Default = 15,
 			Min = 1,
 			Max = 20,
 			Suffix = " FPS",
