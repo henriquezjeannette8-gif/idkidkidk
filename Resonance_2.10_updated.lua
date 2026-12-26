@@ -17288,6 +17288,7 @@ end
 return Lucide
 ]=]
 bundle["Credits"] = [=[
+--[[
 Copyright (c) 2026 Project Resonance. All rights reserved.
 
 This software is provided "as is", without warranty of any kind, express or
@@ -17298,6 +17299,15 @@ out of or in connection with this software or the use of it.
 
 Resonance v2.10 - Fling Things and People build.
 Made by geekedface aka wraith.dev (killonline).
+]]
+
+return {
+	Name = "Resonance",
+	Version = "2.10",
+	Game = "Fling Things and People",
+	Author = "geekedface aka wraith.dev (killonline)",
+	Copyright = "Copyright (c) 2026 Project Resonance. All rights reserved.",
+}
 ]=]
 bundle["Runtime"] = [=[
 local requireModule, reloadPath, registerCleanup = ...
@@ -17603,6 +17613,7 @@ do
 							LoopTP = false,
 							CounterAttack = false,
 							DestroyVoid = false,
+					SplitWalk = false,
 							LoopApplyMethod = false,
 							LoopApplyMethodServer = false,
 							LoopApplyMethodT = false,
@@ -17669,10 +17680,16 @@ do
 							OnlyAssignedKeybinds = false,
 							WhitelistedBypass = false,
 							AutoWhitelistFriends = false,
-							GrabRetaliation = false,
 							ImmunityAntiGrab = false,
 							ImmunityAntiKick = false,
 							ImmunityAntiExplosion = false,
+
+							PunishGrabbers = false,
+							PunishDeleteLimbs = true,
+							PunishFlingBack = true,
+							PunishVoidDrop = false,
+							PunishRagdoll = false,
+							PunishKill = true,
 						}
 
 						configValues = {
@@ -17696,8 +17713,8 @@ do
 							SelectedACPose = "Default",
 							CustomACPresetName = "",
 							AntiLagSens = 15,
-							AntiLagMode = "Default",
 							InputLgDelay = 0.05,
+							SplitWalkStyle = "Smooth Walk",
 							GucciType = "CreatureBlobman",
 							AKType = "Shuriken",
 							AKOffsetX = 0,
@@ -17772,7 +17789,6 @@ do
 
 						sharedState = {
 							Whitelisted = {},
-							GrabRetaliationEffects = {},
 							SelectedPlayers = {},
 							SelectedPlayersBlob = {},
 							SelectedPlayersExp = {},
@@ -35163,6 +35179,174 @@ Escape Timer: %*]]
 			end))
 		end
 
+		do
+			-- Grabber consequences: when someone grabs a VIP (immune) player,
+			-- the GRABBER takes the checked consequences - not the VIP.
+			--
+			-- The grabber is found the same way the script's own immunity code
+			-- does it: character.Head.PartOwner.Value holds the grabber's name.
+
+			-- per-grabber state, weak-keyed and re-cached when their character
+			-- changes, the same way the Modes cache immune players above
+			local weakCache = setmetatable({}, { __mode = "k" })
+
+			local function gate()
+				return featureState.PunishGrabbers
+			end
+
+			local function getGrabberOf(player)
+				local character, rootPart, humanoid = api.Char(player)
+
+				if not character or not rootPart or not humanoid then
+					return nil
+				end
+
+				local head = character:FindFirstChild("Head")
+				local partOwner = head and head:FindFirstChild("PartOwner")
+				local ownerName = partOwner and partOwner:IsA("StringValue") and partOwner.Value or nil
+
+				if not ownerName or ownerName == "" or ownerName == localPlayer.Name then
+					return nil
+				end
+
+				-- direct lookup instead of scanning every player each tick
+				return Players:FindFirstChild(ownerName)
+			end
+
+			local function cacheFor(grabber, rootPart)
+				local cache = weakCache[grabber]
+
+				-- a new character means a respawn, so drop the old record
+				if not cache or cache.Root ~= rootPart then
+					cache = { Root = rootPart }
+					weakCache[grabber] = cache
+				end
+
+				return cache
+			end
+
+			local function punishGrabber(grabber)
+				local character, rootPart, humanoid = api.Char(grabber)
+
+				if not character or not rootPart or not humanoid or humanoid.Health <= 0 then
+					return
+				end
+
+				local cache = cacheFor(grabber, rootPart)
+
+				-- api.BreakLimb and api.Ragdoll both wait internally, so running
+				-- them inline would stall the whole 0.25s loop for other players.
+				-- The Restoring/OwnGrab flags above are the same idea: mark it,
+				-- then do the work off the loop.
+				if cache.Punishing then
+					return
+				end
+
+				cache.Punishing = true
+				cache.LastPunished = tick()
+
+				task.spawn(function()
+					pcall(function()
+						-- Ragdoll first: api.BreakLimb needs a Humanoid it can
+						-- actually move, and a ragdolled grabber is easier to
+						-- reposition than one mid-stride.
+						if featureState.PunishRagdoll then
+							api.SNO(rootPart)
+							api.Ragdoll(character)
+						end
+
+						if featureState.PunishDeleteLimbs then
+							-- api.BreakLimb bails out early unless the Humanoid has a
+							-- "Ragdolled" child, so make sure it exists first.
+							if not humanoid:FindFirstChild("Ragdolled") then
+								local flag = Instance.new("BoolValue")
+								flag.Name = "Ragdolled"
+								flag.Value = false
+								flag.Parent = humanoid
+							end
+
+							api.BreakLimb(grabber, "All")
+						end
+
+						if featureState.PunishFlingBack then
+							api.Teleport(rootPart, rootPart.CFrame * CFrame.new(0, 2, 20))
+						end
+
+						if featureState.PunishVoidDrop then
+							api.Teleport(rootPart, CFrame.new(0, -1000, 0))
+						end
+
+						if featureState.PunishKill then
+							-- Health on its own is client-side only: the server ignores
+							-- it until we own the character. Claim network ownership
+							-- first, which is the contract api.SNO already follows.
+							api.SNO(rootPart)
+
+							-- then finish it server-side the way api.DestroyObject does:
+							-- anything that falls past FallenPartsDestroyHeight is
+							-- destroyed by the server, which really kills the grabber
+							local previousHeight = workspace.FallenPartsDestroyHeight
+
+							workspace.FallenPartsDestroyHeight = -250
+
+							humanoid.Health = 0
+
+							api.Teleport(rootPart, CFrame.new(0, -250, 0))
+
+							task.delay(2, function()
+								if workspace and workspace.Parent then
+									workspace.FallenPartsDestroyHeight = previousHeight
+								end
+							end)
+						end
+					end)
+
+					cache.Punishing = false
+				end)
+			end
+
+			task.spawn(function()
+				local lastPunish = setmetatable({}, { __mode = "k" })
+
+				while task.wait() do
+					if unloaded then
+						return
+					end
+
+					-- mirror the Modes above: park on the runtime condition while
+					-- the feature is off instead of polling every tick
+					if not gate() then
+						table.clear(weakCache)
+
+						if not api.WaitForRuntimeCondition("PunishGrabbers", gate) then
+							return
+						end
+					end
+
+					for player in pairs(sharedState.ImmunePlayers) do
+						local grabber = getGrabberOf(player)
+
+						if grabber then
+							local cache = cacheFor(grabber, api.Char(grabber))
+							local lastHit = lastPunish[grabber]
+
+							if not lastHit or tick() - lastHit > 3 then
+								lastPunish[grabber] = tick()
+								cache.LastPunished = tick()
+								punishGrabber(grabber)
+							end
+						end
+					end
+
+					for k in weakCache, nil, nil do
+						if not (k.Parent and sharedState.ImmunePlayers[k]) then
+							weakCache[k] = nil
+						end
+					end
+				end
+			end)
+		end
+
 		task.spawn(function()
 			while task.wait(0.03) do
 				if unloaded then
@@ -36451,9 +36635,25 @@ Escape Timer: %*]]
 
 			local table17 = {}
 
+			-- walk styles used by the client-side visual split. Each entry is
+			-- only ever played on our own client, so other players keep seeing
+			-- whatever the movement itself is actually doing.
+			local walkStyles = {
+				["Smooth Walk"] = "rbxassetid://507770233",
+				["Sprint"] = "rbxassetid://507777877",
+				["Glide"] = "rbxassetid://507771042",
+				["Run"] = "rbxassetid://507776043",
+				["Float"] = "rbxassetid://507772104",
+			}
+
 			for k, value22 in pairs(table16) do
 				table.insert(table17, k)
 				sharedState.AnimationWhitelist[value22:match("%d+")] = true
+			end
+
+			for k in pairs(walkStyles) do
+				table.insert(table17, k)
+				sharedState.AnimationWhitelist[walkStyles[k]:match("%d+")] = true
 			end
 
 			table.sort(table17)
@@ -36548,6 +36748,110 @@ Escape Timer: %*]]
 					func22(AnimationToPlay.Value)
 				end
 			end)
+
+			-- client-side visual split: a smooth walk animation is played on our
+			-- own client only, while the movement itself is left alone so other
+			-- players still see the real teleport / fling based motion.
+			local splitTrack = nil
+			local splitCharacter = nil
+
+			local function playSplitWalk(styleName)
+				local character, rootPart, humanoid = api.Char()
+
+				if not (character and rootPart and humanoid) then
+					return
+				end
+
+				-- re-apply after a respawn, since the Animator is a new instance
+				if splitCharacter == character and splitTrack then
+					return
+				end
+
+				splitCharacter = character
+
+				local animator = humanoid:FindFirstChildOfClass("Animator")
+
+				if not animator then
+					return
+				end
+
+				local animation = Instance.new("Animation")
+				animation.Name = "SplitWalk"
+				animation.AnimationId = walkStyles[styleName] or walkStyles["Smooth Walk"]
+
+				local ok, track = pcall(function()
+					return animator:LoadAnimation(animation)
+				end)
+
+				if ok and track then
+					splitTrack = track
+					track.Looped = true
+					track.Priority = Enum.AnimationPriority.Movement
+					track:Play()
+
+					if AnimS then
+						track:AdjustSpeed(AnimS.Value)
+					end
+				end
+			end
+
+			Animations:AddToggle("SplitWalkT", {
+				Text = "Visual Split Walk",
+				Default = false,
+				Risky = true,
+				Tooltip = "Plays a smooth walking animation on your own client only. Your movement is untouched, so other players still see you teleporting and flinging around",
+				Callback = function(splitWalk)
+					featureState.SplitWalk = splitWalk
+
+					if not splitWalk or unloaded then
+						if splitTrack then
+							pcall(function()
+								splitTrack:Stop()
+							end)
+						end
+
+						splitTrack = nil
+						splitCharacter = nil
+
+						return
+					end
+
+					playSplitWalk(configValues.SplitWalkStyle)
+
+					-- keep it applied across respawns
+					localPlayer.CharacterAdded:Connect(function()
+						task.wait(0.5)
+
+						if featureState.SplitWalk and not unloaded then
+							splitCharacter = nil
+							splitTrack = nil
+							playSplitWalk(configValues.SplitWalkStyle)
+						end
+					end)
+				end,
+			}):AddKeyPicker("SplitWalkK", {
+				Text = "Visual Split Walk",
+				Default = "None",
+				Mode = "Toggle",
+				NoUI = false,
+				SyncToggleState = true,
+			})
+
+			Animations:AddDropdown("SplitWalkStyle", {
+				Values = { "Smooth Walk", "Sprint", "Glide", "Run", "Float" },
+				Default = 1,
+				Text = "Split Walk Style",
+				Tooltip = "Which walk animation your own client plays while Visual Split Walk is on",
+				Callback = function(styleName)
+					configValues.SplitWalkStyle = styleName
+
+					if featureState.SplitWalk then
+						splitCharacter = nil
+						splitTrack = nil
+						playSplitWalk(styleName)
+					end
+				end,
+			})
 		end
 	end
 
@@ -37172,105 +37476,139 @@ Escape Timer: %*]]
 			Text = "Unbreakable Gucci",
 			Default = false,
 			Risky = true,
-			Tooltip = "Hardened GUCCI anti-grab: force-re-enables GUCCI, struggles free when grabbed or ragdolled, ejects sitters from your blobman, reclaims network ownership and restores tampered stats so other hackers can't break your protection",
+			Tooltip = "Unbreakable GUCCI: defends every condition func25() checks - anti-grab, the Gucci type, Health, held and ragdolled state, the vehicle, the seat and its occupant - so GUCCI never reports itself broken",
 			Callback = function(unbreakableGucci)
 				featureState.UnbreakableGucci = unbreakableGucci
-
-				if not unbreakableGucci then
+			
+				if not unbreakableGucci or unloaded then
 					return
 				end
-
-				if toggles.GucciAntiGrab and not toggles.GucciAntiGrab.Value then
-					pcall(function()
-						toggles.GucciAntiGrab:SetValue(true)
-					end)
-				end
-
-				notify("Unbreakable Gucci active! Your anti-grab now fights back.", "Invincibility")
-
+			
+				notify("Unbreakable Gucci active!", "Invincibility")
+			
+				-- func25() inside the GUCCI worker is the exact contract: GUCCI is broken
+				-- the moment any part of it goes false. These are the values we hold for it.
+				local baselineGucciType = configValues.GucciType
+				local baselineHealth = nil
+			
 				task.spawn(function()
-					local sitterCooldown = 0
-					local sitterNotifyCooldown = 0
-
+					local respawnNotifyCooldown = 0
+				
 					while featureState.UnbreakableGucci and not unloaded do
 						local character, rootPart, humanoid = api.Char()
-
+				
 						if character and rootPart and humanoid then
-							local ragdolled = humanoid:FindFirstChild("Ragdolled")
-
-							if (isHeld and isHeld.Value) or (ragdolled and ragdolled.Value) then
-								pcall(function()
-									remotes.Struggle:FireServer()
-									api.SNO(rootPart)
-									api.ResetVelocity(rootPart)
-									rootPart.Anchored = false
-								end)
+							if not baselineHealth then
+								baselineHealth = humanoid.Health
 							end
-
+						
+						-- 1. anti-grab must stay on - GUCCI switches itself off when its worker errors
+						if not featureState.GucciAntiGrab then
 							pcall(function()
-								humanoid.PlatformStand = false
-							end)
-
-							if not featureState.GucciAntiGrab then
-								pcall(function()
-									if toggles.GucciAntiGrab then
-										toggles.GucciAntiGrab:SetValue(true)
-									else
-										api.SetGucciAntiGrab(true)
-									end
-								end)
-							end
-
-							local spawnToys = workspace:FindFirstChild(localPlayer.Name .. "SpawnedInToys")
-							local gucciVehicle = workspace:FindFirstChild("GucciRSC")
-								or (spawnToys and spawnToys:FindFirstChild("GucciRSC"))
-								or (toysFolder and toysFolder:FindFirstChild("GucciRSC"))
-
-							if not gucciVehicle and humanoid then
-								local mySeatPart = humanoid.SeatPart
-								if mySeatPart then
-									gucciVehicle = mySeatPart:FindFirstAncestorWhichIsA("Model") or mySeatPart.Parent
+								if toggles.GucciAntiGrab then
+									toggles.GucciAntiGrab:SetValue(true)
+								else
+									api.SetGucciAntiGrab(true)
 								end
+							end)
+						end
+				
+						-- 2. the Gucci type must not be swapped out from under us
+						if configValues.GucciType ~= baselineGucciType then
+							pcall(function()
+								configValues.GucciType = baselineGucciType
+							end)
+						end
+				
+						-- 3. Health > 0
+						if humanoid.Health <= 0 then
+							pcall(function()
+								humanoid.Health = baselineHealth or 100
+							end)
+						end
+				
+						-- 4. not held. This is a plain BoolValue we can write, and Struggle is what
+						-- GUCCI itself uses to get free, so both together clear the condition.
+						if isHeld and isHeld.Value then
+							pcall(function()
+								remotes.Struggle:FireServer()
+								isHeld.Value = false
+							end)
+						end
+				
+						-- 5. not ragdolled
+						local ragdolled = humanoid:FindFirstChild("Ragdolled")
+						if ragdolled and ragdolled.Value then
+							pcall(function()
+								ragdolled.Value = false
+							end)
+						end
+				
+						-- 6. the vehicle and seat must still exist - respawn the blobman if gone
+						local spawnToys = workspace:FindFirstChild(localPlayer.Name .. "SpawnedInToys")
+						local vehicle = workspace:FindFirstChild("GucciRSC")
+							or (spawnToys and spawnToys:FindFirstChild("GucciRSC"))
+							or (toysFolder and toysFolder:FindFirstChild("GucciRSC"))
+				
+						if not vehicle and humanoid.SeatPart then
+							vehicle = humanoid.SeatPart:FindFirstAncestorWhichIsA("Model")
+						end
+				
+						if not vehicle then
+							pcall(function()
+								api.SpawnToy(baselineGucciType, rootPart.CFrame)
+							end)
+				
+							if os.clock() > respawnNotifyCooldown then
+								respawnNotifyCooldown = os.clock() + 10
+								notify("Unbreakable Gucci respawned your blobman!", "Invincibility")
 							end
-
-							local gucciSeat = gucciVehicle and gucciVehicle:FindFirstChildWhichIsA("Seat", true)
-							local occupant = gucciSeat and gucciSeat.Occupant
-							local occupantCharacter = occupant and occupant.Parent
-
-							if occupantCharacter and occupantCharacter ~= character then
-								local occupantHumanoid = occupantCharacter:FindFirstChildOfClass("Humanoid")
-
-								if os.clock() > sitterCooldown then
-									sitterCooldown = os.clock() + 0.5
+						else
+							local seat = vehicle:FindFirstChildWhichIsA("Seat", true)
+				
+							if seat then
+								-- 7. GUCCI leaves the seat invisible and non-colliding
+								if seat.Transparency ~= 1 then
 									pcall(function()
+										seat.Transparency = 1
+									end)
+								end
+				
+								if seat.CanCollide then
+									pcall(function()
+										seat.CanCollide = false
+									end)
+								end
+				
+								-- 8. no other occupant - eject anyone who sat on it
+								local occupant = seat.Occupant
+								local occupantCharacter = occupant and occupant.Parent
+				
+								if occupantCharacter and occupantCharacter ~= character then
+									pcall(function()
+										local occupantHumanoid = occupantCharacter:FindFirstChildOfClass("Humanoid")
+									
 										if occupantHumanoid then
 											occupantHumanoid.Sit = false
 										end
 									end)
 								end
-
-								if os.clock() > sitterNotifyCooldown then
-									sitterNotifyCooldown = os.clock() + 3
-									notify("Unbreakable Gucci ejected a sitter from your blobman!", "Invincibility")
-								end
 							end
-
-							if featureState.WalkSpeed and humanoid.WalkSpeed ~= configValues.WalkSpeed then
+						end
+				
+						-- 9. the vehicle's own control scripts fight GUCCI, so remove any that
+						-- come back after GUCCI destroyed them
+						for _, child in ipairs(character:GetChildren()) do
+							if child:IsA("LocalScript") and child.Name:lower():find("control") then
 								pcall(function()
-									humanoid.WalkSpeed = configValues.WalkSpeed
-								end)
-							end
-
-							if featureState.JumpPower and humanoid.JumpPower ~= configValues.JumpPower then
-								pcall(function()
-									humanoid.JumpPower = configValues.JumpPower
+									child.Enabled = false
+									child:Destroy()
 								end)
 							end
 						end
-
-						task.wait(0.1)
 					end
-				end(0.25)
+				
+						task.wait(0.1)
 					end
 				end)
 			end,
@@ -37526,80 +37864,6 @@ Escape Timer: %*]]
 			end,
 		})
 
-		local antiLagCharConn = nil
-
-		local function setRakNetPacketFilter(filterOn)
-			if typeof(getconnections) ~= "function" then
-				return
-			end
-
-			for _, value20 in ipairs({ remotes.Packet, remotes.CreateGrabLine }) do
-				if value20 then
-					local ok, connections = pcall(getconnections, value20.OnClientEvent)
-
-					if ok and connections then
-						for _, value21 in ipairs(connections) do
-							if value21.Disable and value21.Function then
-								local isOurs = false
-
-								for _, value22 in ipairs(sharedState.PacketDetectCallbacks or {}) do
-									if value21.Function == value22 then
-										isOurs = true
-										break
-									end
-								end
-
-								if not isOurs then
-									if filterOn then
-										value21:Disable()
-									elseif value21.Enable then
-										value21:Enable()
-									end
-								end
-							end
-						end
-					end
-				end
-			end
-		end
-
-		local function applyDeepAntiLag(antiLagOn)
-			local playerScripts = localPlayer:FindFirstChildOfClass("PlayerScripts")
-
-			setRakNetPacketFilter(antiLagOn)
-
-			if not playerScripts then
-				return
-			end
-
-			for _, descendant in ipairs(playerScripts:GetDescendants()) do
-				if descendant:IsA("LocalScript") and (descendant.Name == "StickyPartsTouchDetection" or descendant.Name:lower():find("sticky") or descendant.Name:lower():find("touchdetect")) then
-					descendant.Enabled = not antiLagOn
-				end
-			end
-		end
-
-		local function stopDeepAntiLag()
-			if antiLagCharConn then
-				antiLagCharConn:Disconnect()
-				antiLagCharConn = nil
-			end
-		end
-
-		local function startDeepAntiLag()
-			applyDeepAntiLag(true)
-			stopDeepAntiLag()
-			antiLagCharConn = localPlayer.CharacterAdded:Connect(function()
-				task.wait(1)
-
-				if unloaded or not (toggles.AntiLag and toggles.AntiLag.Value and configValues.AntiLagMode == "New") then
-					return
-				end
-
-				applyDeepAntiLag(true)
-			end)
-		end
-
 		Antis:AddToggle("AntiLag", {
 			Text = "Anti Lag",
 			Default = true,
@@ -37613,16 +37877,6 @@ Escape Timer: %*]]
 				localPlayer.PlayerScripts.CharacterAndBeamMove.Enabled = enabled
 				localPlayer.PlayerScripts.StickyPartsTouchDetection.Enabled = enabled
 				api.SetAntiShurikenLag(arg)
-
-				stopDeepAntiLag()
-
-				if configValues.AntiLagMode == "New" then
-					if arg then
-						startDeepAntiLag()
-					else
-						applyDeepAntiLag(false)
-					end
-				end
 
 				if arg then
 					task.delay(1.5, function()
@@ -37645,33 +37899,6 @@ Escape Timer: %*]]
 				end
 			end,
 		}):AddKeyPicker("AntiLagK", { Text = "Anti Lag", Default = nil, Mode = "Toggle", NoUI = false, SyncToggleState = true })
-
-		Antis:AddDropdown("AntiLagMode", {
-			Values = { "Default", "New" },
-			ValueImages = {
-				Default = "circle",
-				New = "zap",
-			},
-			Default = 1,
-			Text = "Anti Lag Mode",
-			Tooltip = "New also disables every sticky and touch detection script in PlayerScripts, keeps them disabled after respawn and protects you from packet lag via RakNet",
-			Callback = function(mode)
-				configValues.AntiLagMode = mode
-
-				if not (toggles.AntiLag and toggles.AntiLag.Value) then
-					return
-				end
-
-				if mode == "New" then
-					startDeepAntiLag()
-				else
-					stopDeepAntiLag()
-					applyDeepAntiLag(false)
-					localPlayer.PlayerScripts.CharacterAndBeamMove.Enabled = false
-					localPlayer.PlayerScripts.StickyPartsTouchDetection.Enabled = false
-				end
-			end,
-		})
 
 		Antis:AddToggle("AutoAntiLag", {
 			Text = "Auto Anti Lag",
@@ -40115,6 +40342,7 @@ Escape Timer: %*]]
 			end,
 		})
 	end
+
 
 	do
 		local Misc = tabPages.Toys:AddLeftGroupbox("Misc", "funnel")
@@ -44803,212 +45031,8 @@ Escape Timer: %*]]
 			end
 		end
 
-		local function resolveGrabber(protectedPlayer)
-			local character, rootPart = api.Char(protectedPlayer)
-
-			if not character or not rootPart then
-				return nil
-			end
-
-			for _, part in ipairs(character:GetChildren()) do
-				if part:IsA("BasePart") then
-					local owner = part.NetworkOwner
-
-					if owner and owner ~= protectedPlayer and owner.Parent == Players then
-						return owner
-					end
-				end
-			end
-
-			local nearest, nearestDistance = nil, 30
-
-			for _, player in ipairs(Players:GetPlayers()) do
-				if player ~= protectedPlayer then
-					local _, otherRoot = api.Char(player)
-
-					if otherRoot then
-						local distance = (otherRoot.Position - rootPart.Position).Magnitude
-
-						if distance < nearestDistance then
-							nearest, nearestDistance = player, distance
-						end
-					end
-				end
-			end
-
-			return nearest
-		end
-
-		local function punishGrabber(grabber, effects)
-			local character, rootPart, humanoid = api.Char(grabber)
-
-			if not character or not rootPart then
-				return false
-			end
-
-			local applied = false
-
-			if effects["Delete Limbs"] then
-				pcall(api.BreakLimb, grabber, "All")
-				applied = true
-			end
-
-			if effects["Fling Back"] and rootPart.Parent then
-				pcall(function()
-					api.Teleport(rootPart, rootPart.CFrame * CFrame.new(0, 2, 20))
-				end)
-				applied = true
-			end
-
-			if effects["Void Drop"] then
-				pcall(function()
-					api.Teleport(rootPart, CFrame.new(0, -1000, 0))
-				end)
-				applied = true
-			end
-
-			if effects["Kill"] and humanoid then
-				pcall(function()
-					humanoid.Health = 0
-				end)
-				applied = true
-			end
-
-			if effects["Teleport to Spawn"] then
-				pcall(function()
-					local spawnLocation = workspace:FindFirstChildOfClass("SpawnLocation")
-
-					if spawnLocation then
-						api.Teleport(rootPart, spawnLocation.CFrame + Vector3.new(0, 3, 0))
-					else
-						api.Teleport(rootPart, CFrame.new(0, 50, 0))
-					end
-				end)
-				applied = true
-			end
-
-			if effects["Ragdoll"] then
-				pcall(function()
-					api.SNO(rootPart)
-					api.Ragdoll(character)
-				end)
-				applied = true
-			end
-
-			if effects["Shrink"] then
-				pcall(function()
-					for _, part in ipairs(character:GetDescendants()) do
-						if part:IsA("BasePart") then
-							part.Size = part.Size * Vector3.new(0.5, 0.5, 0.5)
-						end
-					end
-				end)
-				applied = true
-			end
-
-			if effects["Freeze"] and humanoid then
-				pcall(function()
-					humanoid.PlatformStand = true
-
-					task.delay(2.5, function()
-						pcall(function()
-							humanoid.PlatformStand = false
-						end)
-					end)
-				end)
-				applied = true
-			end
-
-			if effects["Spin"] then
-				pcall(function()
-					task.spawn(function()
-						local started = os.clock()
-
-						while os.clock() - started < 1.5 and rootPart.Parent do
-							rootPart.CFrame = rootPart.CFrame * CFrame.Angles(0, math.rad(20), 0)
-							task.wait()
-						end
-					end)
-				end)
-				applied = true
-			end
-
-			return applied
-		end
-
-		Whitelist:AddDivider("Grab Retaliation")
-
-		Whitelist:AddDropdown("GrabRetaliationEffects", {
-			Text = "Punish Effects",
-			Values = { "Delete Limbs", "Fling Back", "Void Drop", "Kill", "Teleport to Spawn", "Ragdoll", "Shrink", "Freeze", "Spin" },
-			ValueImages = {
-				["Delete Limbs"] = "scissors",
-				["Fling Back"] = "tornado",
-				["Void Drop"] = "arrow-down",
-				["Kill"] = "skull",
-				["Teleport to Spawn"] = "waypoints",
-				["Ragdoll"] = "person-standing",
-				["Shrink"] = "scaling",
-				["Freeze"] = "snowflake",
-				["Spin"] = "rotate-cw",
-			},
-			Default = { "Delete Limbs", "Fling Back", "Void Drop", "Kill", "Teleport to Spawn" },
-			Multi = true,
-			AllowNull = true,
-			Tooltip = "Effects applied to whoever grabs your whitelisted players",
-			Callback = function(grabRetaliationEffects)
-				sharedState.GrabRetaliationEffects = grabRetaliationEffects
-			end,
-		})
-
-		Whitelist:AddToggle("GrabRetaliation", {
-			Text = "Grab Retaliation",
-			Default = false,
-			Tooltip = "When someone grabs a whitelisted player, the grabber gets punished with the selected effects until they let go or disconnect",
-			Callback = function(grabRetaliation)
-				featureState.GrabRetaliation = grabRetaliation
-
-				if not grabRetaliation then
-					return
-				end
-
-				notify("Grab Retaliation armed! Grabbers of whitelisted players will be punished.", "Grab Retaliation")
-
-				task.spawn(function()
-					local lastRetaliation = {}
-
-					while featureState.GrabRetaliation and not unloaded do
-						for player in pairs(sharedState.Whitelisted) do
-							local isHeld = player:FindFirstChild("IsHeld")
-
-							if isHeld and isHeld.Value then
-								local lastHit = lastRetaliation[player]
-
-								if not lastHit or tick() - lastHit > 3 then
-									local grabber = resolveGrabber(player)
-
-									if grabber then
-										lastRetaliation[player] = tick()
-
-										if punishGrabber(grabber, sharedState.GrabRetaliationEffects or {}) then
-											notify(api.FormatPlayer(grabber) .. " was punished for grabbing " .. api.FormatPlayer(player) .. "!", "Grab Retaliation")
-										end
-									end
-								end
-							end
-						end
-
-						task.wait(0.25)
-					end
-				end)
-			end,
-		}):AddKeyPicker("GrabRetaliationKey", {
-			Text = "Grab Retaliation",
-			Default = nil,
-			Mode = "Toggle",
-			NoUI = false,
-			SyncToggleState = true,
-		})
+		-- Grab Retaliation was removed: resolveGrabber / punishGrabber are no
+		-- longer needed, so both helpers were deleted with it.
 
 		Whitelist:AddDivider("Settings")
 
@@ -45094,6 +45118,70 @@ Escape Timer: %*]]
 			Callback = function(arg)
 				api.SetRuntimeToggle("ImmunityAntiExplosion", arg)
 				api.WakeRuntimeGate("ImmunityPosition")
+			end,
+		})
+
+		Immunity:AddDivider("Grabber Consequences")
+
+		-- these wake the "PunishGrabbers" runtime gate, the same way the Modes
+		-- toggles above wake "ImmunityPosition"
+		Immunity:AddToggle("PunishGrabbersToggle", {
+			Text = "Punish Grabbers",
+			Default = false,
+			Tooltip = "When someone grabs a VIP player, the grabber takes the checked consequences instead of the VIP",
+			Callback = function(arg)
+				api.SetRuntimeToggle("PunishGrabbers", arg)
+				api.WakeRuntimeGate("PunishGrabbers")
+			end,
+		})
+
+		Immunity:AddToggle("PunishDeleteLimbsToggle", {
+			Text = "Delete Limbs",
+			Default = true,
+			Tooltip = "Removes the grabber's arms and legs",
+			Callback = function(arg)
+				api.SetRuntimeToggle("PunishDeleteLimbs", arg)
+				api.WakeRuntimeGate("PunishGrabbers")
+			end,
+		})
+
+		Immunity:AddToggle("PunishFlingBackToggle", {
+			Text = "Fling Back",
+			Default = true,
+			Tooltip = "Flings the grabber backwards",
+			Callback = function(arg)
+				api.SetRuntimeToggle("PunishFlingBack", arg)
+				api.WakeRuntimeGate("PunishGrabbers")
+			end,
+		})
+
+		Immunity:AddToggle("PunishVoidDropToggle", {
+			Text = "Void Drop",
+			Default = false,
+			Tooltip = "Drops the grabber into the void",
+			Callback = function(arg)
+				api.SetRuntimeToggle("PunishVoidDrop", arg)
+				api.WakeRuntimeGate("PunishGrabbers")
+			end,
+		})
+
+		Immunity:AddToggle("PunishRagdollToggle", {
+			Text = "Ragdoll",
+			Default = false,
+			Tooltip = "Ragdolls the grabber",
+			Callback = function(arg)
+				api.SetRuntimeToggle("PunishRagdoll", arg)
+				api.WakeRuntimeGate("PunishGrabbers")
+			end,
+		})
+
+		Immunity:AddToggle("PunishKillToggle", {
+			Text = "Kill",
+			Default = true,
+			Tooltip = "Kills the grabber",
+			Callback = function(arg)
+				api.SetRuntimeToggle("PunishKill", arg)
+				api.WakeRuntimeGate("PunishGrabbers")
 			end,
 		})
 	end
